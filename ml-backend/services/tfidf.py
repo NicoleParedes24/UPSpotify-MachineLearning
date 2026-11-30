@@ -32,7 +32,6 @@ def detectar_idioma(palabras: list[str]) -> str:
 
 # Separa el texto en palabras
 def tokenizar(texto: str, quitar_stopwords: bool = True) -> list[str]:
-    # Borra caracteres especiales y pasa a minusculas
     especiales = re.sub(r"[^A-Za-z0-9áéíóúÁÉÍÓÚñÑ]+", " ", texto or "")
     palabras = especiales.lower().split()
     if quitar_stopwords:
