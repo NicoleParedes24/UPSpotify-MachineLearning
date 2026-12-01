@@ -3,16 +3,20 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from routers import search, recommend, songs
+from services.embedding import modelo_ai
 from services.mongo import coleccion_canciones
 from services.tfidf import modelo
 
 
-# Al arrancar: carga las canciones de Mongo y construye la matriz TF-IDF
+# Al arrancar: carga las canciones de Mongo y construye TF-IDF + Embeddings IA
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    canciones = await coleccion_canciones.find({}, {"_id": 0, "vector_embedding": 0}).to_list(None)
+    canciones = await coleccion_canciones.find({}, {"_id": 0}).to_list(None)
     modelo.construir(canciones)
     print(f"Modelo TF-IDF listo: {len(canciones)} canciones")
+    modelo_ai.construir(canciones)
+    dim = modelo_ai.matriz.shape[1] if modelo_ai.matriz is not None else 0
+    print(f"Modelo Embeddings IA listo: {len(canciones)} canciones (dim={dim})")
     yield
 
 
