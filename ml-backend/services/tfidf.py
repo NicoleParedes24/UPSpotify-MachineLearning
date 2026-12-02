@@ -1,5 +1,6 @@
 # Modelo TF-IDF + similitud coseno para busqueda y recomendacion
 import re
+import unicodedata
 
 import nltk
 import numpy as np
@@ -7,10 +8,15 @@ from nltk.corpus import stopwords
 from nltk.stem import SnowballStemmer
 
 # Pesos de la formula ponderada
-PESO_LETRA = 0.75
-PESO_TITULO = 0.10
+PESO_COSENO  = 0.35
+PESO_BM25    = 0.40
+PESO_TITULO  = 0.10
 PESO_ARTISTA = 0.10
-PESO_GENERO = 0.05
+PESO_GENERO  = 0.05
+
+# Parametros BM25
+BM25_K = 1.5
+BM25_B = 0.75
 
 
 # Stopwords en espanol e ingles + muletillas
@@ -23,6 +29,11 @@ STOPWORDS = STOP_ES | STOP_EN | MULETILLAS
 STEMMERS = {"es": SnowballStemmer("spanish"), "en": SnowballStemmer("english")}
 
 
+# Elimina tildes y diacriticos: á->a, é->e, ñ->n, etc.
+def quitar_tildes(texto: str) -> str:
+    return unicodedata.normalize('NFD', texto).encode('ascii', 'ignore').decode('utf-8')
+
+
 # Idioma segun que stopwords aparecen mas
 def detectar_idioma(palabras: list[str]) -> str:
     en = sum(p in STOP_EN for p in palabras)
@@ -32,7 +43,8 @@ def detectar_idioma(palabras: list[str]) -> str:
 
 # Separa el texto en palabras
 def tokenizar(texto: str, quitar_stopwords: bool = True) -> list[str]:
-    especiales = re.sub(r"[^A-Za-z0-9áéíóúÁÉÍÓÚñÑ]+", " ", texto or "")
+    texto = quitar_tildes(texto or "")
+    especiales = re.sub(r"[^A-Za-z0-9]+", " ", texto)
     palabras = especiales.lower().split()
     if quitar_stopwords:
         palabras = [p for p in palabras if p not in STOPWORDS and len(p) > 1]
@@ -41,6 +53,7 @@ def tokenizar(texto: str, quitar_stopwords: bool = True) -> list[str]:
 
 # Tokeniza, quita stopwords y aplica stemming
 def procesar_letra(texto: str) -> list[str]:
+    texto = quitar_tildes(texto or "")
     todas = tokenizar(texto, quitar_stopwords=False)
     stemmer = STEMMERS[detectar_idioma(todas)]
     return [stemmer.stem(p) for p in todas if p not in STOPWORDS and len(p) > 1]
@@ -57,6 +70,9 @@ class ModeloTFIDF:
         self.vocabulario: dict[str, int] = {}
         self.idf: np.ndarray | None = None
         self.matriz: np.ndarray | None = None
+        self._conteos: np.ndarray | None = None   # conteos crudos para BM25
+        self._longitudes: np.ndarray | None = None # longitud de cada doc
+        self._avgdl: float = 0.0
         self.indice_por_id: dict[str, int] = {}
         self._tok_titulo: list[set] = []
         self._tok_artista: list[set] = []
@@ -92,6 +108,11 @@ class ModeloTFIDF:
 
         self.matriz = self._normalizar_filas(wtf * self.idf)
 
+        # Guardar conteos y longitudes para BM25
+        self._conteos   = conteos
+        self._longitudes = conteos.sum(axis=1)
+        self._avgdl      = float(self._longitudes.mean()) if n_docs else 1.0
+
         self._tok_titulo = [set(procesar_letra(c.get("titulo", ""))) for c in self.canciones]
         self._tok_artista = [set(tokenizar(c.get("artista", ""), False)) for c in self.canciones]
         self._tok_genero = [set(tokenizar(c.get("genero", ""), False)) for c in self.canciones]
@@ -117,6 +138,38 @@ class ModeloTFIDF:
         for p in palabras:
             v[self.vocabulario[p]] += 1
         return self._normalizar_filas(self._wtf(v) * self.idf)
+
+    # Score BM25 para todos los documentos dado una query
+    # Mide que tan bien la letra responde a la query sin penalizar letras largas
+    def _bm25(self, query: str) -> np.ndarray:
+        tokens_q = [p for p in procesar_letra(query) if p in self.vocabulario]
+        if not tokens_q or self._conteos is None:
+            return np.zeros(len(self.canciones))
+
+        scores = np.zeros(len(self.canciones))
+        score_max_teorico = 0.0
+
+        for token in tokens_q:
+            col   = self.vocabulario[token]
+            tf    = self._conteos[:, col]
+            idf_t = float(self.idf[col])
+            norm  = 1 - BM25_B + BM25_B * (self._longitudes / self._avgdl)
+            bm25_term = idf_t * (tf * (BM25_K + 1)) / (tf + BM25_K * norm)
+            scores += bm25_term
+            # Score maximo teorico: tf muy alto -> numerador se acerca a idf*(k+1)/1 = idf*(k+1)
+            score_max_teorico += idf_t * (BM25_K + 1)
+
+        # Normalizar por el maximo teorico y aplicar sqrt para amplificar scores medios
+        # sin que ningun valor pueda superar 1.0
+        if score_max_teorico > 0:
+            scores = np.sqrt(scores / score_max_teorico)
+
+        # Alternativa: normalizar por el maximo real del conjunto (mas conservador)
+        # max_score = scores.max()
+        # if max_score > 0:
+        #     scores = scores / max_score
+
+        return np.clip(scores, 0.0, 1.0)
 
     def _resumen(self, i: int, similitud: float) -> dict:
         c = self.canciones[i]
@@ -146,15 +199,21 @@ class ModeloTFIDF:
     # POST /search
     def buscar(self, query: str, top: int = 10) -> list[dict]:
         coseno = self.matriz @ self.vector_query(query)
+        bm25   = self._bm25(query)
 
-        q = set(tokenizar(query, False))
-        q_stem = set(procesar_letra(query))
-        j_titulo = np.array([jaccard(q_stem, t) for t in self._tok_titulo])
-        j_artista = np.array([jaccard(q, a) for a in self._tok_artista])
-        genero = np.array([1.0 if g and g <= q else 0.0 for g in self._tok_genero])
+        q        = set(tokenizar(query, False))
+        q_stem   = set(procesar_letra(query))
+        j_titulo  = np.array([jaccard(q_stem, t) for t in self._tok_titulo])
+        j_artista = np.array([jaccard(q, a)      for a in self._tok_artista])
+        genero    = np.array([1.0 if g and g <= q else 0.0 for g in self._tok_genero])
 
-        total = (PESO_LETRA * coseno + PESO_TITULO * j_titulo
-                 + PESO_ARTISTA * j_artista + PESO_GENERO * genero)
+        total = (
+            PESO_COSENO  * coseno
+          + PESO_BM25    * bm25
+          + PESO_TITULO  * j_titulo
+          + PESO_ARTISTA * j_artista
+          + PESO_GENERO  * genero
+        )
         return self._top(total, top, set())
 
     # POST /recommend

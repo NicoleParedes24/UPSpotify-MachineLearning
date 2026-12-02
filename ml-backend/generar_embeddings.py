@@ -17,8 +17,9 @@ from services.embedding import (
 )
 from services.mongo import client, coleccion_canciones
 
-TAMANO_LOTE = 32
+TAMANO_LOTE = 10  # lotes pequeños para no superar el rate limit
 
+import time
 
 async def main(forzar: bool = False):
     filtro = {} if forzar else {
@@ -59,6 +60,10 @@ async def main(forzar: bool = False):
             actualizadas += 1
 
         print(f"  Progreso: {actualizadas}/{total} canciones actualizadas")
+        # Pausa entre lotes para no superar el rate limit del plan gratuito
+        if inicio + TAMANO_LOTE < total:
+            print(f"  Esperando 15s para evitar rate limit...")
+            time.sleep(15)
 
     print("\n" + "=" * 50)
     print(f"Embeddings guardados: {actualizadas}")

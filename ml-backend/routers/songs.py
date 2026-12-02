@@ -12,10 +12,9 @@ router = APIRouter()
 # ─────────────────────────────────────────────
 @router.get("/popular", response_model=List[CancionResumen])
 async def get_popular():
-    cursor = coleccion_canciones.find({}, {"letra": 0}).limit(20)
-    canciones = []
-    async for doc in cursor:
-        canciones.append(CancionResumen(
+    docs = await coleccion_canciones.find({}, {"letra": 0, "_id": 0}).limit(20).to_list(20)
+    return [
+        CancionResumen(
             id=doc["id"],
             titulo=doc["titulo"],
             artista=doc["artista"],
@@ -24,8 +23,9 @@ async def get_popular():
             fragmento=doc["fragmento"],
             youtube_id=doc["youtube_id"],
             similitud=None,
-        ))
-    return canciones
+        )
+        for doc in docs
+    ]
 
 
 # ─────────────────────────────────────────────

@@ -14,9 +14,18 @@ async def lifespan(app: FastAPI):
     canciones = await coleccion_canciones.find({}, {"_id": 0}).to_list(None)
     modelo.construir(canciones)
     print(f"Modelo TF-IDF listo: {len(canciones)} canciones")
-    modelo_ai.construir(canciones)
-    dim = modelo_ai.matriz.shape[1] if modelo_ai.matriz is not None else 0
-    print(f"Modelo Embeddings IA listo: {len(canciones)} canciones (dim={dim})")
+
+    # Solo construir embeddings si hay API key configurada
+    import os
+    if os.getenv("LLM_API_KEY") or os.getenv("GEMINI_API_KEY"):
+        try:
+            modelo_ai.construir(canciones)
+            dim = modelo_ai.matriz.shape[1] if modelo_ai.matriz is not None else 0
+            print(f"Modelo Embeddings IA listo: {len(canciones)} canciones (dim={dim})")
+        except Exception as e:
+            print(f"[ADVERTENCIA] Modelo IA no disponible: {e}")
+    else:
+        print("[INFO] Sin GEMINI_API_KEY — endpoints /ai deshabilitados hasta configurar la clave")
     yield
 
 
