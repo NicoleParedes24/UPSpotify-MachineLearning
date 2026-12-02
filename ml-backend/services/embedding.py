@@ -1,7 +1,6 @@
 # Modelo de Embeddings con Google Gemini + similitud coseno en NumPy (Sebas)
 import os
 import time
-from pathlib import Path
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -14,7 +13,6 @@ load_dotenv()
 MODELO_EMBEDDING = os.getenv("EMBEDDING_MODEL", "gemini-embedding-001")
 EMBEDDING_DIM = int(os.getenv("EMBEDDING_DIM", "768"))
 TAMANO_LOTE_API = 25
-CACHE_LOCAL_PATH = Path(__file__).parent.parent / ".embeddings_cache.npz"
 
 _cliente_gemini: Optional[genai.Client] = None
 
@@ -31,13 +29,13 @@ def construir_texto_cancion(cancion: dict) -> str:
 
 
 def obtener_cliente() -> genai.Client:
-    """Inicializa el cliente de Google GenAI una sola vez."""
+    """Inicializa el cliente de Google GenAI una sola vez (exige LLM_API_KEY)."""
     global _cliente_gemini
     if _cliente_gemini is None:
-        api_key = os.getenv("LLM_API_KEY") or os.getenv("GEMINI_API_KEY")
+        api_key = (os.getenv("LLM_API_KEY") or "").strip()
         if not api_key:
             raise RuntimeError(
-                "Falta configurar LLM_API_KEY (o GEMINI_API_KEY) en ml-backend/.env"
+                "Falta configurar LLM_API_KEY en las variables de entorno o en ml-backend/.env"
             )
         _cliente_gemini = genai.Client(api_key=api_key)
     return _cliente_gemini
@@ -112,43 +110,9 @@ class ModeloEmbeddings:
         normas = np.linalg.norm(m, axis=-1, keepdims=True)
         return np.divide(m, normas, out=np.zeros_like(m, dtype=np.float32), where=normas > 0)
 
-    @staticmethod
-    def _clave_cancion(c: dict) -> str:
-        return f"{c.get('titulo', '').strip().lower()}|{c.get('artista', '').strip().lower()}"
-
-    @staticmethod
-    def _etiqueta_modelo() -> str:
-        return f"{MODELO_EMBEDDING}:{EMBEDDING_DIM}"
-
-    @classmethod
-    def _cargar_cache_disco(cls) -> Dict[str, np.ndarray]:
-        if not CACHE_LOCAL_PATH.is_file():
-            return {}
-        try:
-            data = np.load(CACHE_LOCAL_PATH, allow_pickle=False)
-            if str(data["modelo"].item()) != cls._etiqueta_modelo():
-                return {}
-            claves = data["claves"].tolist()
-            matriz = data["matriz"].astype(np.float32)
-            return {k: matriz[i] for i, k in enumerate(claves)}
-        except Exception:
-            return {}
-
-    @classmethod
-    def _guardar_cache_disco(cls, claves: List[str], matriz: np.ndarray) -> None:
-        try:
-            np.savez_compressed(
-                CACHE_LOCAL_PATH,
-                modelo=np.array(cls._etiqueta_modelo()),
-                claves=np.array(claves),
-                matriz=matriz.astype(np.float32),
-            )
-        except Exception:
-            pass
-
-    # Construye la matriz de embeddings (usa vector_embedding de Mongo si coincide en dimension;
-    # si no, usa cache local o los calcula con Gemini)
-    def construir(self, canciones: List[dict], usar_cache_disco: bool = True) -> None:
+    # Construye la matriz de embeddings exigiendo siempre LLM_API_KEY
+    def construir(self, canciones: List[dict]) -> None:
+        obtener_cliente()
         self.canciones = [
             {
                 "id": c["id"],
@@ -167,21 +131,15 @@ class ModeloEmbeddings:
             self.matriz = None
             return
 
-        cache = self._cargar_cache_disco() if usar_cache_disco else {}
         vectores: List[Optional[np.ndarray]] = []
         faltantes_idx: List[int] = []
         faltantes_textos: List[str] = []
-        claves: List[str] = []
 
         for i, c in enumerate(canciones):
-            clave = self._clave_cancion(c)
-            claves.append(clave)
             vec_db = c.get("vector_embedding")
 
             if isinstance(vec_db, list) and len(vec_db) == EMBEDDING_DIM:
                 vectores.append(np.asarray(vec_db, dtype=np.float32))
-            elif clave in cache:
-                vectores.append(cache[clave])
             else:
                 vectores.append(None)
                 faltantes_idx.append(i)
@@ -193,10 +151,6 @@ class ModeloEmbeddings:
                 vectores[idx] = np.asarray(vec_list, dtype=np.float32)
 
         matriz_bruta = np.vstack(vectores).astype(np.float32)
-
-        if faltantes_textos and usar_cache_disco:
-            self._guardar_cache_disco(claves, matriz_bruta)
-
         self.matriz = self._normalizar_filas(matriz_bruta)
 
     def _resumen(self, i: int, similitud: float) -> dict:
